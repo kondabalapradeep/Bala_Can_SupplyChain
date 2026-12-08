@@ -3750,23 +3750,36 @@ function forecastData(){
 // Dossier: the 12-period forecast vs actual sales for one can (cans = FG value × BOM cans-per-case, summed over its FGs).
 function fcSalesTable(code,DU,cv,toggle){
   DU=DU==='cases'?'cases':'cans';cv=cv||(n=>Math.round(n));
-  // Build BOTH unit bases exactly: cans = forecast × BOM cans-per-case, cases = raw forecast cases (so the toggle is exact).
-  const fcC=new Array(12).fill(0),slC=new Array(12).fill(0),fcK=new Array(12).fill(0),slK=new Array(12).fill(0);const fgset=new Set();
-  const add=(src,arrCan,arrCase)=>{if(!src)return;for(const fg in src){const comps=state.billMap[fg]||comboComps(fg);if(!comps)continue;for(const c of comps){if(c.can!==code)continue;fgset.add(fg);const a=src[fg]||[];for(let p=0;p<12;p++){arrCan[p]+=(+a[p]||0)*(c.qty||0);arrCase[p]+=(+a[p]||0);}}}};
-  add(state.forecast,fcC,fcK);add(state.sales,slC,slK);
+  // ROLLING 12-MONTH view: the current fiscal period sits in the middle, with the last ~6 periods behind it and the
+  // next ~6 ahead — spanning 2026 into 2027 using the 2027 forecast. Build both unit bases exactly (cans = forecast ×
+  // BOM cans-per-case, cases = raw forecast cases) across every period, then slice the window around NOW.
+  const has27=!!state.forecast27;
+  const FL=has27?FISCAL_ALL:FISCAL26;const NP=FL.length;   // 2026 fills periods 0-11, 2027 fills 12-23
+  const fcC=new Array(NP).fill(0),slC=new Array(NP).fill(0),fcK=new Array(NP).fill(0),slK=new Array(NP).fill(0);const fgset=new Set();
+  const addSrc=(src,off,arrCan,arrCase)=>{if(!src)return;for(const fg in src){const comps=state.billMap[fg]||comboComps(fg);if(!comps)continue;for(const c of comps){if(c.can!==code)continue;fgset.add(fg);const a=src[fg]||[];for(let p=0;p<12;p++){const i=off+p;if(i>=NP)break;arrCan[i]+=(+a[p]||0)*(c.qty||0);arrCase[i]+=(+a[p]||0);}}}};
+  addSrc(state.forecast,0,fcC,fcK);if(has27)addSrc(state.forecast27,12,fcC,fcK);
+  addSrc(state.sales,0,slC,slK);   // actual sales exist for 2026 only; 2027 is all still "to sell"
   if(fcC.every(v=>v<0.5)&&slC.every(v=>v<0.5))return '';
   const isC=DU==='cases';const fcP=isC?fcK:fcC,slP=isC?slK:slC;const unit=isC?'cases':'cans';
-  const T=today();let curP=-1;for(let i=0;i<FISCAL26.length;i++){if(T>=FISCAL26[i].sd&&T<=FISCAL26[i].ed){curP=i;break;}}
+  const T=today();let curIdx=-1;for(let i=0;i<NP;i++){if(T>=FL[i].sd&&T<=FL[i].ed){curIdx=i;break;}}if(curIdx<0)curIdx=0;
+  // 12-period window centered on NOW: 5 behind + current + 6 ahead, clamped to the calendar we have
+  const WIN=Math.min(12,NP);let start=curIdx-5;if(start<0)start=0;let end=start+WIN-1;if(end>NP-1){end=NP-1;start=Math.max(0,end-WIN+1);}
+  const idxs=[];for(let i=start;i<=end;i++)idxs.push(i);
   const hasSales=!!state.sales;const rem=fcP.map((v,i)=>Math.max(0,v-slP[i]));
-  const sum=a=>a.reduce((x,y)=>x+y,0);const sh=v=>fmt(Math.round(v));
-  const th=`<tr><th>${unit}</th>${FISCAL26.map((P,i)=>`<th class="num ${i===curP?'cur':''}">P${P.p}${i===curP?' · NOW':''}</th>`).join('')}<th class="num">Total</th></tr>`;
-  const rowr=(label,arr,color)=>`<tr><td style="font-weight:700;color:${color}">${label}</td>${arr.map((v,i)=>`<td class="num ${i===curP?'cur':''}">${v<0.5?'·':sh(v)}</td>`).join('')}<td class="num"><b>${sh(sum(arr))}</b></td></tr>`;
-  return `<div class="mh" style="margin-top:16px">📈 Forecast vs sales by period <span style="font-weight:600;color:var(--faint)">· ${isC?'finished-good cases':'cans (cases × BOM cans-per-case)'}${fgset.size?' · '+[...fgset].join(', '):''}</span>${toggle||''}</div>
-    <div style="font-size:10.5px;color:var(--faint);margin:-2px 0 6px">Each period's <b>forecast</b> and the <b>actual sales</b> that landed in it across the 12 fiscal periods.${hasSales?' <b style="color:#b06d00">Left to sell</b> = forecast − sold — what still drives demand; a period sold through shows 0 and adds no more forecast demand.':' <i>Load a Sales-to-date file to also see sold &amp; remaining.</i>'}</div>
+  const diff=fcP.map((v,i)=>v-slP[i]);   // SIGNED forecast − sold: + = forecast still above sales (left to sell), − = sold past forecast
+  const sh=v=>fmt(Math.round(v));const winSum=arr=>idxs.reduce((s,i)=>s+arr[i],0);
+  const plab=(P,i)=>`P${P.p}${P.yr===2027?"&nbsp;'27":''}${i===curIdx?' · NOW':''}`;
+  const th=`<tr><th>${unit}</th>${idxs.map(i=>`<th class="num ${i===curIdx?'cur':''}">${plab(FL[i],i)}</th>`).join('')}<th class="num">12-mo</th></tr>`;
+  const rowr=(label,arr,color)=>`<tr><td style="font-weight:700;color:${color}">${label}</td>${idxs.map(i=>`<td class="num ${i===curIdx?'cur':''}">${arr[i]<0.5?'·':sh(arr[i])}</td>`).join('')}<td class="num"><b>${sh(winSum(arr))}</b></td></tr>`;
+  const sgn=v=>{const z=Math.abs(v)<0.5;return `<span style="color:${z?'var(--faint)':(v<0?'var(--red)':'#2f7a3f')}">${z?'·':(v<0?'−':'+')+sh(Math.abs(v))}</span>`;};
+  const diffRow=`<tr style="border-top:2px solid var(--line)"><td style="font-weight:700">Δ Forecast − Sold</td>${idxs.map(i=>`<td class="num ${i===curIdx?'cur':''}" style="font-weight:600">${sgn(diff[i])}</td>`).join('')}<td class="num"><b>${sgn(winSum(diff))}</b></td></tr>`;
+  return `<div class="mh" style="margin-top:16px">📈 Forecast vs sales — rolling 12 months <span style="font-weight:600;color:var(--faint)">· ${isC?'finished-good cases':'cans (cases × BOM cans-per-case)'}${fgset.size?' · '+[...fgset].join(', '):''}</span>${toggle||''}</div>
+    <div style="font-size:10.5px;color:var(--faint);margin:-2px 0 6px"><b>NOW</b> sits in the middle — the last ~6 fiscal periods behind it and the next ~6 ahead${has27?' (2027 from the uploaded 2027 forecast)':' — <i>load the 2027 forecast to roll past P12</i>'}.${hasSales?' <b style="color:#b06d00">Left to sell</b> = forecast − sold (floored at 0). <b>Δ Forecast − Sold</b> is the signed variance — <b style="color:#2f7a3f">+ green</b> = forecast still above sales, <b style="color:var(--red)">− red</b> = sold past forecast. Future periods are all still to sell.':' <i>Load a Sales-to-date file to also see sold, remaining &amp; the variance.</i>'}</div>
     <div style="overflow-x:auto"><table class="mt sotable" style="font-size:11px">${th}
       ${rowr('Forecast',fcP,'#2f5da8')}
       ${hasSales?rowr('Sold',slP,'#2f7a3f'):''}
       ${hasSales?rowr('Left to sell',rem,'#b06d00'):''}
+      ${hasSales?diffRow:''}
     </table></div>`;
 }
 // Days-of-supply roll-forward table (fiscal periods, forward only) — the traceable version of the single DOS number,
@@ -5675,7 +5688,7 @@ $('#floorList').addEventListener('keydown',e=>{if(e.key==='Enter')applyFloor();}
 $('#floorCount').textContent=state.floor.size+' cans on quick-turn';
 $('#hdToday').textContent=today().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric',year:'numeric'});
 $('#hmPeriod').textContent='Period '+(today().getMonth()+1)+' · today '+dstr(today());
-if($('#hdBuild'))$('#hdBuild').textContent='BUILD v85.18 · Embedded 13-week plan updated to the wk-of-2026-11-09 file (Dec 1 week off, plant off 12/28–01/01; Worth Street shutdown 11/30) — 291 FGs, 22 weekly columns through 2027-04-05 · '+new Date().toISOString().slice(0,10);
+if($('#hdBuild'))$('#hdBuild').textContent='BUILD v85.20 · Rolling-12-month Forecast-vs-sales table now adds a signed Δ Forecast − Sold variance row (green = forecast above sales, red = sold past forecast) with a 12-month net · '+new Date().toISOString().slice(0,10);
 loadPolicies();   // restore locked policies saved in this browser (a shared snapshot, loaded below, overrides them)
 try{const fx=localStorage.getItem('canDash_flex');if(fx){const codes=fx.split(/[\s,;]+/).map(s=>s.trim()).filter(s=>/^\d{4,6}$/.test(s));state.flexed=new Set(codes);const fe=$('#flexList');if(fe)fe.value=codes.join(', ');const fc=$('#flexCount');if(fc)fc.textContent=codes.length+' flexed-in';}}catch(e){}
 try{const ix=localStorage.getItem('canDash_ignore');if(ix){const codes=ix.split(/[\s,;]+/).map(s=>s.trim()).filter(s=>/^\d{4,6}$/.test(s));state.ignored=new Set(codes);const ie=$('#ignoreList');if(ie)ie.value=codes.join(', ');const ic=$('#ignoreCount');if(ic)ic.textContent=codes.length?codes.length+' ignored — hidden everywhere':'';}}catch(e){}
